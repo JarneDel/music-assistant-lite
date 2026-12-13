@@ -208,14 +208,12 @@ def test_sqlite_tmpdir_respects_existing_value(
 @pytest.mark.parametrize(
     ("total_ram_gb", "expected_cache_kib", "expected_mmap_bytes"),
     [
-        (0.0, 64000, 2 * GIB),  # unknown -> fail open to the generous "capable" tier
-        (1.0, 16000, 256 * 1024 * 1024),
-        (2.0, 32000, GIB),
-        (4.0, 64000, 2 * GIB),  # capable: unchanged from the previous 64MB cache
-        (8.0, 128000, 2 * GIB),  # plenty of RAM: larger cache for performance
-        (12.0, 512000, 2 * GIB),  # large host: keep a big library hot
-        (16.0, 1024000, 2 * GIB),  # very large host
-        (32.0, 1024000, 2 * GIB),
+        (0.0, 16000, 64 * 1024 * 1024),
+        (1.0, 8000, 16 * 1024 * 1024),
+        (2.0, 12000, 32 * 1024 * 1024),
+        (4.0, 16000, 64 * 1024 * 1024),
+        (8.0, 32000, 128 * 1024 * 1024),
+        (16.0, 32000, 128 * 1024 * 1024),
     ],
 )
 def test_sqlite_memory_settings_scale_with_ram(
@@ -240,8 +238,8 @@ async def test_setup_applies_ram_scaled_pragmas(
     db = DatabaseConnection(str(tmp_path / "scaled.db"))
     await db.setup()
     try:
-        assert await _read_pragma_int(db, "cache_size") == -32000
-        assert await _read_pragma_int(db, "mmap_size") == GIB
+        assert await _read_pragma_int(db, "cache_size") == -12000
+        assert await _read_pragma_int(db, "mmap_size") == 32 * 1024 * 1024
     finally:
         await db.close()
 

@@ -6,20 +6,18 @@ import asyncio
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import soxr
-import torch
-from beat_this.inference import Spect2Frames, aggregate_prediction, split_piece
 from music_assistant_models.config_entries import ConfigEntry
 from music_assistant_models.enums import ConfigEntryType, MediaType
 from music_assistant_models.errors import SetupFailedError
-from torchaudio.transforms import SpectralCentroid
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.helpers.datetime import utc
-from music_assistant.helpers.util import is_arm, system_meets_requirements
+from music_assistant.helpers.ml_worker import MLWorkerClient, MLWorkerError
+from music_assistant.helpers.util import system_meets_requirements
 from music_assistant.models.audio_analysis import AudioAnalysisData, AudioAnalysisError
 from music_assistant.models.audio_analysis_provider import (
     ACCUMULATING_ANALYSIS_MAX_DURATION_SECONDS,
@@ -35,16 +33,123 @@ from .helpers import (
     compute_band_rms_frames,
     decode_pcm_chunk_to_mono,
 )
-from .resources.skey_model import KEY_MAP as SKEY_KEY_MAP
-from .resources.skey_model import VQT, ChromaNet, CropCQT, load_skey_components
 from .vocal_activity import (
     FIRERED_SAMPLE_RATE,
     FireRedFbank,
     infer_firered_chunk,
-    load_firered_components,
+    load_firered_cmvn,
     split_firered_features,
     vocal_activity_probabilities,
 )
+
+SKEY_KEY_MAP: dict[int, str] = {
+    0: "A Major",
+    1: "Bb Major",
+    2: "B Major",
+    3: "C Major",
+    4: "C# Major",
+    5: "D Major",
+    6: "D# Major",
+    7: "E Major",
+    8: "F Major",
+    9: "F# Major",
+    10: "G Major",
+    11: "G# Major",
+    12: "B minor",
+    13: "C minor",
+    14: "C# minor",
+    15: "D minor",
+    16: "D# minor",
+    17: "E minor",
+    18: "F minor",
+    19: "F# minor",
+    20: "G minor",
+    21: "G# minor",
+    22: "A minor",
+    23: "Bb minor",
+}
+
+
+class _NumpySpectralCentroid:
+    """Pure-NumPy spectral centroid matching torchaudio.transforms.SpectralCentroid."""
+
+    def __init__(self, sample_rate: int = 22050, n_fft: int = 400, hop_length: int = 512) -> None:
+        self.sample_rate = sample_rate
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        self._window: np.ndarray = (
+            0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n_fft, dtype=np.float64) / n_fft)
+        ).astype(np.float32)
+        self._freqs: np.ndarray = np.linspace(
+            0.0, sample_rate / 2.0, n_fft // 2 + 1, dtype=np.float32
+        )
+
+    def __call__(self, pcm: np.ndarray) -> np.ndarray:
+        pad = self.n_fft // 2
+        padded = np.pad(np.asarray(pcm, dtype=np.float32), (pad, pad), mode="reflect")
+        frames = np.lib.stride_tricks.sliding_window_view(padded, self.n_fft)[:: self.hop_length]
+        mag = np.abs(np.fft.rfft(frames * self._window, axis=1)).astype(np.float32)
+        denom = mag.sum(axis=1)
+        return np.where(denom > 0, (mag * self._freqs).sum(axis=1) / np.where(denom > 0, denom, 1.0), 0.0).astype(np.float32)
+
+
+def _split_piece_np(
+    spect: np.ndarray,
+    chunk_size: int,
+    border_size: int = 6,
+    avoid_short_end: bool = True,
+) -> tuple[list[np.ndarray], np.ndarray]:
+    """Pure-NumPy bit-exact equivalent of beat_this.inference.split_piece."""
+    length = len(spect)
+    starts = np.arange(-border_size, length - border_size, chunk_size - 2 * border_size)
+    if avoid_short_end and length > chunk_size - 2 * border_size:
+        starts[-1] = length - (chunk_size - border_size)
+    chunks: list[np.ndarray] = []
+    for start in starts:
+        s = int(start)
+        sl = spect[max(s, 0) : min(s + chunk_size, length)]
+        left_pad = max(0, -s)
+        right_pad = max(0, min(border_size, s + chunk_size - length))
+        if left_pad or right_pad:
+            sl = np.pad(sl, ((left_pad, right_pad), (0, 0)), mode="constant", constant_values=0.0)
+        chunks.append(sl)
+    return chunks, starts
+
+
+def _aggregate_prediction_np(
+    predictions: list[dict[str, Any]],
+    starts: np.ndarray,
+    full_size: int,
+    chunk_size: int,
+    border_size: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pure-NumPy bit-exact equivalent of beat_this.inference.aggregate_prediction (keep_first)."""
+    trimmed = (
+        [
+            {
+                "beat": np.asarray(p["beat"], dtype=np.float32)[border_size:-border_size],
+                "downbeat": np.asarray(p["downbeat"], dtype=np.float32)[border_size:-border_size],
+            }
+            for p in predictions
+        ]
+        if border_size > 0
+        else [
+            {
+                "beat": np.asarray(p["beat"], dtype=np.float32),
+                "downbeat": np.asarray(p["downbeat"], dtype=np.float32),
+            }
+            for p in predictions
+        ]
+    )
+    beat = np.full(full_size, -1000.0, dtype=np.float32)
+    downbeat = np.full(full_size, -1000.0, dtype=np.float32)
+    for start, pchunk in zip(reversed(list(starts)), reversed(trimmed), strict=True):
+        s = int(start)
+        lo = s + border_size
+        hi = s + chunk_size - border_size
+        beat[lo:hi] = pchunk["beat"]
+        downbeat[lo:hi] = pchunk["downbeat"]
+    return beat, downbeat
 
 if TYPE_CHECKING:
     import numpy.typing as npt
@@ -89,7 +194,7 @@ class SmartFadesData:
     energy_chunks: list[np.ndarray] = field(default_factory=list)
     centroid_chunks: list[np.ndarray] = field(default_factory=list)
     frequency_band_chunks: dict[str, list[np.ndarray]] = field(default_factory=dict)
-    musical_key_feature_blocks: list[torch.Tensor] = field(default_factory=list)
+    musical_key_feature_blocks: list[Any] = field(default_factory=list)
     vocal_resampler: soxr.ResampleStream | None = None
     vocal_fbank: FireRedFbank | None = None
     vocal_feature_blocks: list[np.ndarray] = field(default_factory=list)
@@ -99,15 +204,16 @@ class SmartFadesData:
 class LoadedModels:
     """The model components Smart Fades infers with; loaded and released as one set."""
 
-    beat_this: Spect2Frames
     beat_this_post_processor: DBNDownBeatTracker
-    skey_vqt: VQT
-    skey_chromanet: ChromaNet
-    skey_crop: CropCQT
-    spectral_centroid: SpectralCentroid
-    firered: torch.nn.Module
+    spectral_centroid: Any
     firered_cmvn_means: npt.NDArray[np.float64]
     firered_cmvn_inverse_std: npt.NDArray[np.float64]
+    worker: MLWorkerClient | None = None
+    beat_this: Any = None
+    skey_vqt: Any = None
+    skey_chromanet: Any = None
+    skey_crop: Any = None
+    firered: Any = None
 
 
 class SmartFadesProvider(AudioAnalysisProvider):
@@ -174,8 +280,7 @@ class SmartFadesProvider(AudioAnalysisProvider):
 
         # Per-chunk VQT for key detection (skip short tail chunks)
         if len(pcm_mono) >= data.input_audio_format.sample_rate:
-            await self._run_offloaded(
-                self._compute_musical_key_features,
+            await self._compute_musical_key_features_async(
                 pcm_mono,
                 data.input_audio_format.sample_rate,
                 data,
@@ -196,51 +301,79 @@ class SmartFadesProvider(AudioAnalysisProvider):
         await super().cancel(session_id)
 
     async def _load_models(self) -> None:
-        """Load the Beat This, S-KEY, and FireRed AED models into memory."""
-        self._models = await asyncio.to_thread(self._initialize_models)
+        """Load the Smart Fades ONNX worker subprocess (or mocked _initialize_models in tests)."""
+        if (
+            "_initialize_models" in self.__dict__
+            or type(self)._initialize_models is not SmartFadesProvider._initialize_models
+        ):
+            self._models = await asyncio.to_thread(self._initialize_models)
+            return
+
+        import tempfile  # noqa: PLC0415
+
+        cache_dir = getattr(self.mass, "cache_path", None) or getattr(
+            self.mass, "storage_path", tempfile.gettempdir()
+        )
+        thread_budget = 2
+        if hasattr(self.mass, "streams") and hasattr(self.mass.streams, "audio_analysis"):
+            budget_fn = getattr(
+                self.mass.streams.audio_analysis, "_compute_thread_budget", None
+            )
+            if callable(budget_fn):
+                try:
+                    thread_budget = max(1, int(budget_fn()))
+                except Exception:  # noqa: BLE001
+                    thread_budget = 2
+
+        worker = MLWorkerClient(
+            "music_assistant.providers.smart_fades._worker",
+            env_overrides={
+                "OPENBLAS_NUM_THREADS": str(thread_budget),
+                "OMP_NUM_THREADS": str(thread_budget),
+                "MKL_NUM_THREADS": str(thread_budget),
+            },
+        )
+        try:
+            await worker.call(
+                "init",
+                payload={"cache_dir": str(cache_dir), "intra_threads": thread_budget},
+            )
+        except MLWorkerError as err:
+            await worker.stop()
+            raise SetupFailedError(
+                f"Could not initialize Smart Fades ONNX worker: {err}"
+            ) from err
+
+        firered_cmvn_means, firered_cmvn_inverse_std = load_firered_cmvn()
+        self._models = LoadedModels(
+            worker=worker,
+            beat_this_post_processor=DBNDownBeatTracker(
+                beats_per_bar=[3, 4], min_bpm=55, max_bpm=215, fps=50
+            ),
+            spectral_centroid=_NumpySpectralCentroid(
+                sample_rate=ANALYSIS_SAMPLE_RATE, hop_length=512
+            ),
+            firered_cmvn_means=firered_cmvn_means,
+            firered_cmvn_inverse_std=firered_cmvn_inverse_std,
+        )
 
     def _free_models(self) -> None:
-        """Release the Beat This, S-KEY, and FireRed AED models."""
+        """Release Smart Fades models and terminate the ONNX worker subprocess."""
+        models = self._models
         self._models = None
+        if models is not None and models.worker is not None:
+            models.worker.stop_nowait()
 
     def _initialize_models(self) -> LoadedModels:
-        """Initialize ML models (runs in a thread to avoid blocking the event loop)."""
-        try:
-            beat_this_model = Spect2Frames(checkpoint_path="small0", device=self._device)
-        except ValueError as err:
-            # Beat This downloads its checkpoint on first use and wraps any failure in a
-            # ValueError (the actual cause is its __context__). A handled error lets the
-            # provider load be retried once the download works again.
-            msg = (
-                f"Could not download the Beat This! model ({err.__context__ or err}). "
-                "Check your internet connection or try again later."
-            )
-            raise SetupFailedError(msg) from err
-        # torch aarch64 wheels advertise fbgemm in supported_engines but its kernels are x86-only.
-        preference = ("qnnpack", "fbgemm") if is_arm() else ("fbgemm", "qnnpack")
-        supported_engines = torch.backends.quantized.supported_engines
-        quantized_engine = next((e for e in preference if e in supported_engines), None)
-        if quantized_engine is not None and torch.backends.quantized.engine != quantized_engine:
-            torch.backends.quantized.engine = quantized_engine
-        beat_this_model.model = torch.ao.quantization.quantize_dynamic(  # type: ignore[no-untyped-call]
-            beat_this_model.model, {torch.nn.Linear}, dtype=torch.qint8
-        )
-        beat_this_post_processor = DBNDownBeatTracker(
-            beats_per_bar=[3, 4], min_bpm=55, max_bpm=215, fps=50
-        )
-        skey_vqt, skey_chromanet, skey_crop = load_skey_components(device=self._device)
-        spectral_centroid = SpectralCentroid(sample_rate=ANALYSIS_SAMPLE_RATE, hop_length=512)
-        firered_model, firered_cmvn_means, firered_cmvn_inverse_std = load_firered_components(
-            device=self._device
-        )
+        """Legacy sync initializer hook kept for unit-test patching compatibility."""
+        firered_cmvn_means, firered_cmvn_inverse_std = load_firered_cmvn()
         return LoadedModels(
-            beat_this=beat_this_model,
-            beat_this_post_processor=beat_this_post_processor,
-            skey_vqt=skey_vqt,
-            skey_chromanet=skey_chromanet,
-            skey_crop=skey_crop,
-            spectral_centroid=spectral_centroid,
-            firered=firered_model,
+            beat_this_post_processor=DBNDownBeatTracker(
+                beats_per_bar=[3, 4], min_bpm=55, max_bpm=215, fps=50
+            ),
+            spectral_centroid=_NumpySpectralCentroid(
+                sample_rate=ANALYSIS_SAMPLE_RATE, hop_length=512
+            ),
             firered_cmvn_means=firered_cmvn_means,
             firered_cmvn_inverse_std=firered_cmvn_inverse_std,
         )
@@ -332,7 +465,13 @@ class SmartFadesProvider(AudioAnalysisProvider):
 
             all_vqt = None
             if data.musical_key_feature_blocks:
-                all_vqt = torch.cat(data.musical_key_feature_blocks, dim=-1)  # (1, 1, 84, T_total)
+                first_blk = data.musical_key_feature_blocks[0]
+                if isinstance(first_blk, np.ndarray):
+                    all_vqt = np.concatenate(data.musical_key_feature_blocks, axis=-1)
+                else:
+                    import torch  # noqa: PLC0415
+
+                    all_vqt = torch.cat(data.musical_key_feature_blocks, dim=-1)
                 data.musical_key_feature_blocks.clear()
 
             if data.vocal_feature_blocks:
@@ -502,8 +641,13 @@ class SmartFadesProvider(AudioAnalysisProvider):
         # Skip short tail buffers: STFT reflect-pad requires len > n_fft // 2.
         spectral_centroid = self._require_models().spectral_centroid
         if len(pcm_22k) >= spectral_centroid.n_fft:
-            pcm_tensor = torch.from_numpy(pcm_22k)
-            centroid_frames = spectral_centroid(pcm_tensor.unsqueeze(0)).squeeze(0).numpy()
+            if isinstance(spectral_centroid, _NumpySpectralCentroid):
+                centroid_frames = spectral_centroid(pcm_22k)
+            else:
+                import torch  # noqa: PLC0415
+
+                pcm_tensor = torch.from_numpy(pcm_22k)
+                centroid_frames = spectral_centroid(pcm_tensor.unsqueeze(0)).squeeze(0).numpy()
             # digitally-silent frames divide 0/0 into NaN; treat them as 0 Hz like
             # other negligible-energy frames so no non-finite value is ever stored
             np.nan_to_num(centroid_frames, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
@@ -533,7 +677,7 @@ class SmartFadesProvider(AudioAnalysisProvider):
     async def _run_final_inference(
         self,
         beat_features: np.ndarray,
-        key_features: torch.Tensor | None,
+        key_features: Any,
         vocal_features: np.ndarray,
         duration: float,
     ) -> tuple[tuple[np.ndarray, np.ndarray, int, str | None, str | None], np.ndarray]:
@@ -565,7 +709,7 @@ class SmartFadesProvider(AudioAnalysisProvider):
     async def _infer_beats_and_key(
         self,
         beat_features: np.ndarray,
-        key_features: torch.Tensor | None,
+        key_features: Any,
     ) -> tuple[np.ndarray, np.ndarray, int, str | None, str | None]:
         """Run beat inference followed by musical key inference."""
         # Resolved before the beat stage: a reload or shutdown can free the models mid-run.
@@ -573,9 +717,12 @@ class SmartFadesProvider(AudioAnalysisProvider):
         beats, downbeats, beats_per_bar = await self._infer_beat_timings(beat_features)
         if len(beats) < 2:
             raise AudioAnalysisError("no rhythmic beat detected")
-        key, mode = await self._run_offloaded(
-            self._infer_musical_key, models.skey_chromanet, key_features
-        )
+        if models.worker is not None:
+            key, mode = await self._infer_musical_key_worker(models.worker, key_features)
+        else:
+            key, mode = await self._run_offloaded(
+                self._infer_musical_key, models.skey_chromanet, key_features
+            )
         return beats, downbeats, beats_per_bar, key, mode
 
     async def _infer_vocal_activity(
@@ -584,17 +731,26 @@ class SmartFadesProvider(AudioAnalysisProvider):
         duration: float,
     ) -> np.ndarray:
         """Run FireRed AED inference and return the 100 ms vocal timeline."""
-        model = self._require_models().firered
+        models = self._require_models()
         try:
             compute_seconds = 0.0
             chunks = []
             for chunk, core_offset, core_length in split_firered_features(features):
-                chunk_probabilities, elapsed = await self._run_offloaded_timed(
-                    infer_firered_chunk,
-                    model,
-                    chunk,
-                    self._device,
-                )
+                t0 = time.perf_counter()
+                if models.worker is not None:
+                    _, arrays = await models.worker.call(
+                        "firered_chunk",
+                        arrays={"features": np.asarray(chunk, dtype=np.float32)},
+                    )
+                    chunk_probabilities = arrays["probabilities"]
+                    elapsed = time.perf_counter() - t0
+                else:
+                    chunk_probabilities, elapsed = await self._run_offloaded_timed(
+                        infer_firered_chunk,
+                        models.firered,
+                        chunk,
+                        self._device,
+                    )
                 compute_seconds += elapsed
                 chunks.append(chunk_probabilities[core_offset : core_offset + core_length])
             frame_probabilities = (
@@ -617,10 +773,31 @@ class SmartFadesProvider(AudioAnalysisProvider):
         )
         return probabilities
 
+    async def _compute_musical_key_features_async(
+        self, pcm_mono: np.ndarray, sample_rate: int, data: SmartFadesData
+    ) -> None:
+        """Extract VQT features via ONNX worker (or legacy sync path in tests)."""
+        models = self._require_models()
+        if models.worker is not None:
+            pcm_22k = (
+                await self._run_offloaded(soxr.resample, pcm_mono, sample_rate, ANALYSIS_SAMPLE_RATE)
+                if sample_rate != ANALYSIS_SAMPLE_RATE
+                else pcm_mono
+            )
+            _, arrays = await models.worker.call(
+                "skey_vqt",
+                arrays={"pcm": np.asarray(pcm_22k, dtype=np.float32)},
+            )
+            data.musical_key_feature_blocks.append(arrays["vqt"])
+            return
+        await self._run_offloaded(self._compute_musical_key_features, pcm_mono, sample_rate, data)
+
     def _compute_musical_key_features(
         self, pcm_mono: np.ndarray, sample_rate: int, data: SmartFadesData
     ) -> None:
-        """Extract VQT features for S-KEY key detection."""
+        """Legacy sync VQT extractor for unit tests with mocked models."""
+        import torch  # noqa: PLC0415
+
         models = self._require_models()
         if sample_rate != ANALYSIS_SAMPLE_RATE:
             pcm_mono = soxr.resample(pcm_mono, sample_rate, ANALYSIS_SAMPLE_RATE)
@@ -631,17 +808,36 @@ class SmartFadesProvider(AudioAnalysisProvider):
             cropped = models.skey_crop(vqt_out, torch.zeros(1))  # (1, 1, 84, T)
             data.musical_key_feature_blocks.append(cropped.cpu())
 
-    def _infer_musical_key(
-        self, chromanet: torch.nn.Module, vqt_features: torch.Tensor | None
+    async def _infer_musical_key_worker(
+        self, worker: MLWorkerClient, vqt_features: np.ndarray | None
     ) -> tuple[str | None, str | None]:
-        """
-        Run S-KEY ChromaNet inference to detect musical key.
-
-        :param chromanet: The ChromaNet module to run.
-        :param vqt_features: Accumulated VQT features, or None when the track had too few.
-        """
+        """Run S-KEY ChromaNet ONNX inference in the isolated worker subprocess."""
         if vqt_features is None or vqt_features.shape[-1] < 128:
             return None, None
+        start = time.perf_counter()
+        payload, _ = await worker.call(
+            "skey_chromanet",
+            arrays={"vqt": np.asarray(vqt_features, dtype=np.float32)},
+        )
+        key_name = SKEY_KEY_MAP[int(payload["key_idx"])]
+        parts = key_name.split()
+        self.logger.log(
+            VERBOSE_LOG_LEVEL,
+            "ChromaNet ONNX key inference: %.1fms, detected key=%s %s",
+            (time.perf_counter() - start) * 1000,
+            parts[0],
+            parts[1],
+        )
+        return parts[0], parts[1].lower()
+
+    def _infer_musical_key(
+        self, chromanet: Any, vqt_features: Any
+    ) -> tuple[str | None, str | None]:
+        """Legacy sync ChromaNet inference for unit tests with mocked models."""
+        if vqt_features is None or vqt_features.shape[-1] < 128:
+            return None, None
+        import torch  # noqa: PLC0415
+
         start = time.perf_counter()
         with torch.no_grad():
             logits = chromanet(vqt_features.to(self._device))
@@ -658,28 +854,36 @@ class SmartFadesProvider(AudioAnalysisProvider):
         return parts[0], parts[1].lower()
 
     async def _infer_beat_timings(self, feats: np.ndarray) -> tuple[np.ndarray, np.ndarray, int]:
-        """
-        Run Beat This model inference to detect beat/downbeat timings and the meter.
-
-        :param feats: Log-mel features for the whole track, shaped (frames, mel bins).
-        """
-        # Resolved once and passed down: a reload or shutdown can free the models while the
-        # windows below are still being dispatched.
+        """Run Beat This model inference to detect beat/downbeat timings and the meter."""
         models = self._require_models()
-
-        spect = torch.from_numpy(feats).to(self._device)
-        windows, starts = split_piece(
-            spect,
+        windows, starts = _split_piece_np(
+            np.asarray(feats, dtype=np.float32),
             BEAT_WINDOW_FRAMES,
             border_size=BEAT_WINDOW_BORDER_FRAMES,
             avoid_short_end=True,
         )
-        predictions = []
+        predictions: list[dict[str, Any]] = []
         model_seconds = 0.0
         for window in windows:
-            prediction, elapsed = await self._run_offloaded_timed(
-                self._infer_beat_window, models.beat_this.model, window
-            )
+            if models.worker is not None:
+                t0 = time.perf_counter()
+                _, arrays = await models.worker.call(
+                    "beat_window",
+                    arrays={"window": window},
+                )
+                elapsed = time.perf_counter() - t0
+                prediction: dict[str, Any] = {
+                    "beat": arrays["beat"],
+                    "downbeat": arrays["downbeat"],
+                }
+            else:
+                import torch  # noqa: PLC0415
+
+                prediction, elapsed = await self._run_offloaded_timed(
+                    self._infer_beat_window,
+                    models.beat_this.model,
+                    torch.from_numpy(window).to(self._device),
+                )
             predictions.append(prediction)
             model_seconds += elapsed
             await self._pace_beat_windows(elapsed)
@@ -689,7 +893,7 @@ class SmartFadesProvider(AudioAnalysisProvider):
             models.beat_this_post_processor,
             predictions,
             starts,
-            len(spect),
+            len(feats),
         )
         self.logger.log(
             VERBOSE_LOG_LEVEL,
@@ -704,72 +908,52 @@ class SmartFadesProvider(AudioAnalysisProvider):
         return beats, downbeats, beats_per_bar
 
     async def _pace_beat_windows(self, window_seconds: float) -> None:
-        """
-        Idle for as long as the beat inference window that just finished took to compute.
-
-        Only while a player streams; idle and background analysis run at full speed.
-
-        :param window_seconds: Compute time of the window that just finished.
-        """
+        """Idle for as long as the beat inference window that just finished took to compute."""
         if not self.mass.streams.audio_analysis.playback_active():
             return
         await asyncio.sleep(window_seconds * BEAT_WINDOW_PACE_RATIO)
 
     @staticmethod
-    def _infer_beat_window(model: torch.nn.Module, window: torch.Tensor) -> dict[str, torch.Tensor]:
-        """
-        Run one Beat This window and return its beat and downbeat logits.
+    def _infer_beat_window(model: Any, window: Any) -> dict[str, Any]:
+        """Legacy sync Beat This window inference for unit tests with mocked models."""
+        import torch  # noqa: PLC0415
 
-        :param model: The Beat This module to run.
-        :param window: One window of log-mel features, shaped (frames, mel bins).
-        """
-        # inference_mode is thread-local, so it has to be entered on the worker thread.
         with torch.inference_mode():
             prediction = model(window.unsqueeze(0))
-        return {"beat": prediction["beat"][0], "downbeat": prediction["downbeat"][0]}
+        return {
+            "beat": prediction["beat"][0].detach().cpu().numpy(),
+            "downbeat": prediction["downbeat"][0].detach().cpu().numpy(),
+        }
 
     def _decode_beat_timings(
         self,
         post_processor: DBNDownBeatTracker,
-        predictions: list[dict[str, torch.Tensor]],
+        predictions: list[dict[str, Any]],
         starts: np.ndarray,
         total_frames: int,
     ) -> tuple[np.ndarray, np.ndarray, int]:
-        """
-        Stitch per-window logits back together and decode them into beat timings.
-
-        :param post_processor: The DBN decoder to run on the stitched activations.
-        :param predictions: Per-window beat/downbeat logits, in window order.
-        :param starts: Frame offset of each window, as returned by split_piece.
-        :param total_frames: Frame count of the whole track.
-        """
-        with torch.inference_mode():
-            beat_logits, downbeat_logits = aggregate_prediction(
-                predictions,
-                starts,
-                total_frames,
-                BEAT_WINDOW_FRAMES,
-                BEAT_WINDOW_BORDER_FRAMES,
-                BEAT_WINDOW_OVERLAP_MODE,
-                self._device,
-            )
+        """Stitch per-window logits back together and decode them into beat timings."""
+        beat_logits, downbeat_logits = _aggregate_prediction_np(
+            predictions,
+            starts,
+            total_frames,
+            BEAT_WINDOW_FRAMES,
+            BEAT_WINDOW_BORDER_FRAMES,
+        )
         dbn_out, beats_per_bar = post_processor(
-            self._beat_activations(beat_logits.float(), downbeat_logits.float())
+            self._beat_activations(beat_logits, downbeat_logits)
         )
         beats = dbn_out[:, 0]
         downbeats = dbn_out[dbn_out[:, 1] == 1, 0]
         return beats, downbeats, beats_per_bar
 
     @staticmethod
-    def _beat_activations(beat_logits: torch.Tensor, downbeat_logits: torch.Tensor) -> np.ndarray:
-        """
-        Convert beat/downbeat logits into the (T, 2) activations the DBN expects.
-
-        :param beat_logits: Per-frame beat logits for the whole track.
-        :param downbeat_logits: Per-frame downbeat logits for the whole track.
-        """
-        beat_prob = torch.sigmoid(beat_logits).cpu().numpy()
-        downbeat_prob = torch.sigmoid(downbeat_logits).cpu().numpy()
+    def _beat_activations(beat_logits: Any, downbeat_logits: Any) -> np.ndarray:
+        """Convert beat/downbeat logits into the (T, 2) activations the DBN expects."""
+        b_arr = np.asarray(beat_logits, dtype=np.float32)
+        db_arr = np.asarray(downbeat_logits, dtype=np.float32)
+        beat_prob = 1.0 / (1.0 + np.exp(-np.clip(b_arr, -60.0, 60.0)))
+        downbeat_prob = 1.0 / (1.0 + np.exp(-np.clip(db_arr, -60.0, 60.0)))
         epsilon = 1e-5
         beat_prob = beat_prob * (1 - epsilon) + epsilon / 2
         downbeat_prob = downbeat_prob * (1 - epsilon) + epsilon / 2

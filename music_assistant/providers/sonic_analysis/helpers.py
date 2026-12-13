@@ -4,11 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import librosa
 import numpy as np
 import numpy.typing as npt
-import torch
-import torchaudio.transforms as torchaudio_transforms
 
 from music_assistant.models.audio_analysis import AudioAnalysisData
 
@@ -18,9 +15,12 @@ _SILENCE_THRESHOLD = 0.01
 _STFT_N_FFT = 2048
 _STFT_HOP = 512
 
-# periodic=False matches scipy/librosa's symmetric Hann; torch's periodic=True
-# default produces ~1e-3 per-sample STFT drift that propagates into features.
-_HANN_WINDOW = torch.hann_window(_STFT_N_FFT, periodic=False, dtype=torch.float32)
+# Symmetric Hann window (matches scipy/librosa and torch.hann_window(..., periodic=False)).
+_HANN_WINDOW: npt.NDArray[np.float32] = np.hanning(_STFT_N_FFT).astype(np.float32)
+# Periodic Hann window for MelSpectrogram onset strength (matches torchaudio MelSpectrogram default).
+_HANN_WINDOW_PERIODIC: npt.NDArray[np.float32] = (
+    0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(_STFT_N_FFT, dtype=np.float64) / _STFT_N_FFT)
+).astype(np.float32)
 
 _CHROMA_SR = 22050  # filterbank-baked sample rate — must match audio SR
 _CONTRAST_N_BANDS = 6
@@ -30,14 +30,84 @@ _ROUGHNESS_CONTRAST_MAX_DB = 80.0  # rough physical ceiling for spectral contras
 _ROUGHNESS_CONTRAST_WEIGHT = 0.6  # weighting of contrast-derived component
 _ROUGHNESS_FLATNESS_WEIGHT = 0.4  # weighting of flatness-derived component
 
-_CHROMA_FILTERBANK = torch.from_numpy(
-    librosa.filters.chroma(sr=_CHROMA_SR, n_fft=_STFT_N_FFT, n_chroma=12)
-).to(dtype=torch.float32)
+
+def _build_chroma_filterbank(
+    sr: int,
+    n_fft: int,
+    n_chroma: int = 12,
+    tuning: float = 0.0,
+    ctroct: float = 5.0,
+    octwidth: float = 2.0,
+) -> npt.NDArray[np.float32]:
+    """Pure-NumPy bit-exact equivalent of librosa.filters.chroma (zero librosa/scipy/numba)."""
+    n_freqs = n_fft // 2 + 1
+    freqs = np.linspace(0.0, sr, n_fft, endpoint=False)[1:]
+    a440 = 440.0 * (2.0 ** (tuning / n_chroma))
+    frqbins = n_chroma * np.log2(freqs / (a440 / 16.0))
+    frqbins = np.concatenate(([frqbins[0] - 1.5 * n_chroma], frqbins))
+    binwidthbins = np.maximum(np.diff(frqbins, append=frqbins[-1]), 1.0)
+    dist = frqbins[np.newaxis, :] - np.arange(n_chroma, dtype=np.float64)[:, np.newaxis]
+    n_chroma2 = round(n_chroma / 2)
+    dist = np.remainder(dist + n_chroma2 + 10 * n_chroma, n_chroma) - n_chroma2
+    wts = np.exp(-0.5 * (2.0 * dist / binwidthbins[np.newaxis, :]) ** 2)
+    norms = np.linalg.norm(wts, axis=0, keepdims=True)
+    wts = np.divide(wts, norms, out=np.zeros_like(wts), where=norms > 0)
+    wts *= np.exp(-0.5 * (((frqbins / n_chroma - ctroct) / octwidth) ** 2))[np.newaxis, :]
+    wts = np.roll(wts, -3 * (n_chroma // 12), axis=0)
+    return wts[:, :n_freqs].astype(np.float32)
+
+
+def _build_slaney_mel_filterbank(
+    sr: int,
+    n_fft: int,
+    n_mels: int,
+    fmin: float = 0.0,
+    fmax: float | None = None,
+) -> npt.NDArray[np.float32]:
+    """Pure-NumPy Slaney mel filterbank matching librosa.filters.mel(..., norm='slaney')."""
+    if fmax is None:
+        fmax = sr / 2.0
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = np.log(6.4) / 27.0
+
+    def _hz_to_mel(hz: npt.NDArray[np.float64] | float) -> npt.NDArray[np.float64]:
+        arr = np.asarray(hz, dtype=np.float64)
+        return np.where(
+            arr >= min_log_hz,
+            min_log_mel + np.log(np.maximum(arr, 1e-12) / min_log_hz) / logstep,
+            arr / f_sp,
+        )
+
+    def _mel_to_hz(mel: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        return np.where(
+            mel >= min_log_mel,
+            min_log_hz * np.exp(logstep * (mel - min_log_mel)),
+            f_sp * mel,
+        )
+
+    n_freqs = n_fft // 2 + 1
+    fftfreqs = np.linspace(0.0, sr / 2.0, n_freqs, dtype=np.float64)
+    mel_f = _mel_to_hz(np.linspace(_hz_to_mel(fmin), _hz_to_mel(fmax), n_mels + 2, dtype=np.float64))
+    fdiff = np.diff(mel_f)
+    ramps = mel_f[:, np.newaxis] - fftfreqs[np.newaxis, :]
+    lower = -ramps[:-2] / fdiff[:-1, np.newaxis]
+    upper = ramps[2:] / fdiff[1:, np.newaxis]
+    weights = np.maximum(0.0, np.minimum(lower, upper))
+    enorm = 2.0 / (mel_f[2 : n_mels + 2] - mel_f[:n_mels])
+    weights *= enorm[:, np.newaxis]
+    return weights.astype(np.float32)
+
+
+_CHROMA_FILTERBANK: npt.NDArray[np.float32] = _build_chroma_filterbank(
+    sr=_CHROMA_SR, n_fft=_STFT_N_FFT, n_chroma=12
+)
 
 
 def _compute_contrast_band_masks(
     sample_rate: int, n_fft: int, n_bands: int, fmin: float
-) -> list[torch.Tensor]:
+) -> list[npt.NDArray[np.bool_]]:
     """
     Return a list of boolean bin-masks, one per (n_bands+1) contrast bands.
 
@@ -50,8 +120,8 @@ def _compute_contrast_band_masks(
     :param fmin: Lowest band edge in Hz.
     """
     n_freqs = n_fft // 2 + 1
-    freqs = torch.linspace(0.0, sample_rate / 2.0, n_freqs)
-    masks: list[torch.Tensor] = [freqs <= fmin]
+    freqs = np.linspace(0.0, sample_rate / 2.0, n_freqs, dtype=np.float32)
+    masks: list[npt.NDArray[np.bool_]] = [freqs <= fmin]
     for i in range(n_bands):
         lo = fmin * (2.0**i)
         hi = fmin * (2.0 ** (i + 1)) if i < n_bands - 1 else sample_rate / 2.0
@@ -64,21 +134,32 @@ _CONTRAST_BAND_MASKS = _compute_contrast_band_masks(
 )
 
 _MEL_N_MELS = 128
-# pad_mode="constant" matches librosa.feature.melspectrogram; "reflect" drifts
-# the onset envelope ~8% in downstream rhythmic_regularity.
-_MEL_TRANSFORM = torchaudio_transforms.MelSpectrogram(
-    sample_rate=_CHROMA_SR,
+# Slaney-normalized mel filterbank matching torchaudio.transforms.MelSpectrogram(..., norm="slaney", mel_scale="slaney")
+_MEL_FILTERBANK: npt.NDArray[np.float32] = _build_slaney_mel_filterbank(
+    sr=_CHROMA_SR,
     n_fft=_STFT_N_FFT,
-    hop_length=_STFT_HOP,
     n_mels=_MEL_N_MELS,
-    f_min=0.0,
-    f_max=_CHROMA_SR / 2.0,
-    power=2.0,
-    center=True,
-    pad_mode="constant",
-    norm="slaney",
-    mel_scale="slaney",
+    fmin=0.0,
+    fmax=_CHROMA_SR / 2.0,
 )
+
+
+def _stft_magnitude_np(
+    audio: npt.NDArray[np.float32],
+    window: npt.NDArray[np.float32],
+    *,
+    pad_mode: str = "reflect",
+) -> npt.NDArray[np.float32]:
+    """Compute magnitude STFT matching torch.stft(..., center=True, normalized=False)."""
+    pad = _STFT_N_FFT // 2
+    if pad_mode == "reflect":
+        padded = np.pad(audio, (pad, pad), mode="reflect")
+    else:
+        padded = np.pad(audio, (pad, pad), mode="constant", constant_values=0.0)
+    frames = np.lib.stride_tricks.sliding_window_view(padded, _STFT_N_FFT)[::_STFT_HOP]
+    windowed = frames * window
+    spec = np.fft.rfft(windowed, axis=1)
+    return np.abs(spec).T.astype(np.float32)
 
 
 @dataclass
@@ -112,52 +193,32 @@ def extract_block_features(audio: np.ndarray, sample_rate: int) -> BlockFeatures
         return None
     bf = BlockFeatures()
 
-    audio_t = torch.from_numpy(audio).to(dtype=torch.float32)
+    audio_f32 = np.asarray(audio, dtype=np.float32)
+    stft_mag = _stft_magnitude_np(audio_f32, _HANN_WINDOW, pad_mode="reflect")
+    stft_power = stft_mag * stft_mag
 
-    stft_complex = torch.stft(
-        audio_t,
-        n_fft=_STFT_N_FFT,
-        hop_length=_STFT_HOP,
-        window=_HANN_WINDOW,
-        center=True,
-        pad_mode="reflect",
-        return_complex=True,
-        normalized=False,
-    )
-    stft_mag_t = stft_complex.abs()
-    stft_power_t = stft_mag_t**2
-
-    bf.chroma_frames.append(_chroma_stft_torch(stft_power_t))
-    bf.contrast_frames.append(_spectral_contrast_torch(stft_mag_t))
-    bf.centroid_frames.append(_spectral_centroid_torch(stft_mag_t, sample_rate))
-    bf.flatness_frames.append(_spectral_flatness_torch(stft_mag_t))
-    bf.rms_frames.append(_rms_torch(audio_t))
-    bf.onset_env_frames.append(_onset_strength_torch(audio_t))
+    bf.chroma_frames.append(_chroma_stft_np(stft_power))
+    bf.contrast_frames.append(_spectral_contrast_np(stft_mag))
+    bf.centroid_frames.append(_spectral_centroid_np(stft_mag, sample_rate))
+    bf.flatness_frames.append(_spectral_flatness_np(stft_mag))
+    bf.rms_frames.append(_rms_np(audio_f32))
+    bf.onset_env_frames.append(_onset_strength_np(audio_f32))
 
     return bf
 
 
-def _chroma_stft_torch(power: torch.Tensor) -> np.ndarray:
-    """
-    Torch-native chroma_stft equivalent to librosa.feature.chroma_stft(S=power).
-
-    :param power: Power spectrogram (magnitude**2), shape (n_freqs, n_frames).
-    """
+def _chroma_stft_np(power: npt.NDArray[np.float32]) -> np.ndarray:
+    """Numpy chroma_stft equivalent to librosa.feature.chroma_stft(S=power)."""
     raw = _CHROMA_FILTERBANK @ power
-    col_max = raw.abs().amax(dim=0, keepdim=True)
-    col_max = torch.clamp(col_max, min=1e-10)
-    return np.asarray((raw / col_max).numpy())
+    col_max = np.maximum(np.abs(raw).max(axis=0, keepdims=True), np.float32(1e-10))
+    return np.asarray(raw / col_max, dtype=np.float32)
 
 
-def _spectral_contrast_torch(mag: torch.Tensor) -> np.ndarray:
-    """
-    Torch-native spectral_contrast matching librosa defaults (n_bands=6, quantile=0.02).
-
-    :param mag: Magnitude spectrogram, shape (n_freqs, n_frames).
-    """
+def _spectral_contrast_np(mag: npt.NDArray[np.float32]) -> np.ndarray:
+    """Numpy spectral_contrast matching librosa defaults (n_bands=6, quantile=0.02)."""
     n_bands = _CONTRAST_N_BANDS
     n_frames = mag.shape[1]
-    result = torch.zeros((n_bands + 1, n_frames), dtype=mag.dtype)
+    result = np.zeros((n_bands + 1, n_frames), dtype=np.float32)
 
     for band_idx, mask in enumerate(_CONTRAST_BAND_MASKS):
         band = mag[mask]
@@ -165,83 +226,59 @@ def _spectral_contrast_torch(mag: torch.Tensor) -> np.ndarray:
         if n == 0:
             continue
         k = max(1, int(np.ceil(_CONTRAST_QUANTILE * n)))
-        peak_vals, _ = torch.topk(band, k, dim=0, largest=True, sorted=False)
-        valley_vals, _ = torch.topk(band, k, dim=0, largest=False, sorted=False)
-        peak_mean = peak_vals.mean(dim=0)
-        valley_mean = valley_vals.mean(dim=0)
-        # 10*log10 to match librosa's default linear=False dB output.
+        if k >= n:
+            peak_mean = band.mean(axis=0)
+            valley_mean = peak_mean
+        else:
+            peak_vals = np.partition(band, n - k, axis=0)[n - k :]
+            valley_vals = np.partition(band, k - 1, axis=0)[:k]
+            peak_mean = peak_vals.mean(axis=0)
+            valley_mean = valley_vals.mean(axis=0)
         result[band_idx] = 10.0 * (
-            torch.log10(torch.clamp(peak_mean, min=1e-10))
-            - torch.log10(torch.clamp(valley_mean, min=1e-10))
+            np.log10(np.maximum(peak_mean, np.float32(1e-10)))
+            - np.log10(np.maximum(valley_mean, np.float32(1e-10)))
         )
-    return np.asarray(result.numpy())
+    return result
 
 
-def _onset_strength_torch(audio: torch.Tensor) -> np.ndarray:
-    """
-    Torch-native onset strength envelope matching librosa.onset.onset_strength defaults.
-
-    :param audio: 1D time-domain audio tensor.
-    """
-    # The dB conversion (vs plain log) is load-bearing: it clips silent
-    # regions to a common floor, otherwise tiny diffs leak into
-    # rhythmic_regularity and shift downstream scalars by ~8%.
-    mel = _MEL_TRANSFORM(audio)
-    ref = mel.max().clamp(min=1e-10)
-    mel_db = 10.0 * torch.log10(torch.clamp(mel, min=1e-10 * ref) / ref)
-    mel_db = torch.clamp(mel_db, min=mel_db.max() - 80.0)
-
-    diff = torch.diff(mel_db, dim=-1)
-    rectified = torch.clamp(diff, min=0.0)
-    envelope = rectified.mean(dim=0)
-    return np.asarray(envelope.numpy())
+def _onset_strength_np(audio: npt.NDArray[np.float32]) -> np.ndarray:
+    """Numpy onset strength envelope matching librosa.onset.onset_strength defaults."""
+    mag = _stft_magnitude_np(audio, _HANN_WINDOW_PERIODIC, pad_mode="constant")
+    mel = _MEL_FILTERBANK @ (mag * mag)
+    ref = max(float(mel.max()), 1e-10)
+    mel_db = 10.0 * np.log10(np.maximum(mel, 1e-10 * ref) / ref)
+    mel_db = np.maximum(mel_db, float(mel_db.max()) - 80.0)
+    diff = np.diff(mel_db, axis=-1)
+    rectified = np.maximum(diff, 0.0)
+    return np.asarray(rectified.mean(axis=0), dtype=np.float32)
 
 
-def _spectral_centroid_torch(mag: torch.Tensor, sample_rate: int) -> np.ndarray:
-    """
-    Per-frame spectral centroid (Hz), shape (1, n_frames) matching librosa.
-
-    :param mag: Magnitude spectrogram, shape (n_freqs, n_frames).
-    :param sample_rate: Sample rate in Hz.
-    """
+def _spectral_centroid_np(mag: npt.NDArray[np.float32], sample_rate: int) -> np.ndarray:
+    """Per-frame spectral centroid (Hz), shape (1, n_frames) matching librosa."""
     n_freqs = mag.shape[0]
-    freqs = torch.linspace(0.0, sample_rate / 2.0, n_freqs, dtype=mag.dtype)
-    weighted = (freqs.unsqueeze(1) * mag).sum(dim=0)
-    total = mag.sum(dim=0)
-    centroid = torch.where(total > 0, weighted / total, torch.zeros_like(weighted))
-    return np.asarray(centroid.unsqueeze(0).numpy())
+    freqs = np.linspace(0.0, sample_rate / 2.0, n_freqs, dtype=np.float32)[:, np.newaxis]
+    weighted = (freqs * mag).sum(axis=0)
+    total = mag.sum(axis=0)
+    centroid = np.where(total > 0, weighted / np.where(total > 0, total, 1.0), 0.0)
+    return np.asarray(centroid[np.newaxis, :], dtype=np.float32)
 
 
-def _spectral_flatness_torch(mag: torch.Tensor) -> np.ndarray:
-    """
-    Per-frame spectral flatness (geom/arith mean), shape (1, n_frames).
-
-    :param mag: Magnitude spectrogram (NOT power; this function squares
-        internally to match librosa's default behavior), shape (n_freqs, n_frames).
-        Contrast with :func:`_chroma_stft_torch`, which accepts power directly.
-    """
-    power = mag**2
-    power = torch.clamp(power, min=1e-10)
-    log_power = torch.log(power)
-    geom_mean = torch.exp(log_power.mean(dim=0))
-    arith_mean = power.mean(dim=0)
+def _spectral_flatness_np(mag: npt.NDArray[np.float32]) -> np.ndarray:
+    """Per-frame spectral flatness (geom/arith mean), shape (1, n_frames)."""
+    power = np.maximum(mag * mag, np.float32(1e-10))
+    geom_mean = np.exp(np.log(power).mean(axis=0))
+    arith_mean = power.mean(axis=0)
     flatness = geom_mean / arith_mean
-    return np.asarray(flatness.unsqueeze(0).numpy())
+    return np.asarray(flatness[np.newaxis, :], dtype=np.float32)
 
 
-def _rms_torch(audio: torch.Tensor) -> np.ndarray:
-    """
-    Per-frame RMS, shape (1, n_frames), matching librosa.feature.rms defaults.
-
-    :param audio: 1D time-domain audio tensor.
-    """
-    frame_length = _STFT_N_FFT
-    hop_length = _STFT_HOP
-    pad = frame_length // 2
-    padded = torch.nn.functional.pad(audio, (pad, pad), mode="constant", value=0.0)
-    frames = padded.unfold(0, frame_length, hop_length)
-    rms = torch.sqrt((frames**2).mean(dim=1))
-    return np.asarray(rms.unsqueeze(0).numpy())
+def _rms_np(audio: npt.NDArray[np.float32]) -> np.ndarray:
+    """Per-frame RMS, shape (1, n_frames), matching librosa.feature.rms defaults."""
+    pad = _STFT_N_FFT // 2
+    padded = np.pad(audio, (pad, pad), mode="constant", constant_values=0.0)
+    frames = np.lib.stride_tricks.sliding_window_view(padded, _STFT_N_FFT)[::_STFT_HOP]
+    rms = np.sqrt((frames * frames).mean(axis=1))
+    return np.asarray(rms[np.newaxis, :], dtype=np.float32)
 
 
 def merge_block_features(target: BlockFeatures, source: BlockFeatures) -> None:
@@ -381,6 +418,43 @@ def _derive_roughness(contrast: np.ndarray, flatness: np.ndarray) -> float:
     )
 
 
+def _detect_onsets_np(onset_env: np.ndarray, sample_rate: int, hop_length: int = _STFT_HOP) -> np.ndarray:
+    """Pure-NumPy onset peak picker matching librosa.onset.onset_detect defaults."""
+    env = np.asarray(onset_env, dtype=np.float64).reshape(-1)
+    n = env.size
+    if n < 3:
+        return np.empty(0, dtype=np.int64)
+    lo = float(env.min())
+    hi = float(env.max())
+    if hi - lo <= 1e-12:
+        return np.empty(0, dtype=np.int64)
+    norm = (env - lo) / (hi - lo)
+
+    fps = sample_rate / float(hop_length)
+    pre_max = max(1, round(0.03 * fps))
+    post_max = max(1, round(0.00 * fps)) + 1
+    pre_avg = max(1, round(0.10 * fps))
+    post_avg = max(1, round(0.10 * fps)) + 1
+    wait = max(1, round(0.03 * fps))
+    delta = 0.07
+
+    peaks: list[int] = []
+    last_peak = -wait - 1
+    for i in range(n):
+        if i - last_peak <= wait:
+            continue
+        w_max_lo = max(0, i - pre_max)
+        w_max_hi = min(n, i + post_max)
+        if norm[i] < norm[w_max_lo:w_max_hi].max():
+            continue
+        w_avg_lo = max(0, i - pre_avg)
+        w_avg_hi = min(n, i + post_avg)
+        if norm[i] >= float(norm[w_avg_lo:w_avg_hi].mean()) + delta:
+            peaks.append(i)
+            last_peak = i
+    return np.asarray(peaks, dtype=np.int64)
+
+
 def _derive_rhythmic_regularity(onset_env: np.ndarray, sample_rate: int) -> float:
     """
     Estimate rhythmic regularity as 1 minus the normalized CV of inter-onset intervals.
@@ -388,7 +462,7 @@ def _derive_rhythmic_regularity(onset_env: np.ndarray, sample_rate: int) -> floa
     :param onset_env: Concatenated onset strength envelope.
     :param sample_rate: Sample rate in Hz.
     """
-    onset_frames = librosa.onset.onset_detect(onset_envelope=onset_env, sr=sample_rate)
+    onset_frames = _detect_onsets_np(onset_env, sample_rate)
     if len(onset_frames) < 2:
         return 0.0
     ioi = np.diff(onset_frames).astype(np.float64)

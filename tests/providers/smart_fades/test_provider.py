@@ -468,79 +468,45 @@ async def test_setup_raises_when_requirements_not_met(
         await smart_fades.setup(mass_mock, manifest_mock, config_mock)
 
 
-def test_initialize_models_raises_setup_failed_on_checkpoint_download_error(
+@pytest.mark.asyncio
+async def test_initialize_models_raises_setup_failed_on_checkpoint_download_error(
     provider: SmartFadesProvider,
 ) -> None:
-    """A failed Beat This checkpoint download raises a retryable error naming the cause."""
-    beat_this_error = ValueError("Could not load the checkpoint given the provided name", "small0")
-    beat_this_error.__context__ = OSError("HTTP Error 503: Service Unavailable")
+    """A failed ONNX worker init raises a retryable SetupFailedError naming the cause."""
+    from music_assistant.helpers.ml_worker import MLWorkerError
 
     with (
         patch(
-            "music_assistant.providers.smart_fades.provider.Spect2Frames",
-            side_effect=beat_this_error,
+            "music_assistant.providers.smart_fades.provider.MLWorkerClient.call",
+            side_effect=MLWorkerError("HTTP Error 503: Service Unavailable"),
+        ),
+        patch(
+            "music_assistant.providers.smart_fades.provider.MLWorkerClient.stop",
+            new=AsyncMock(),
         ),
         pytest.raises(SetupFailedError, match="HTTP Error 503: Service Unavailable"),
     ):
-        provider._initialize_models()
+        await provider._load_models()
 
 
-def test_initialize_models_uses_expected_components(provider: SmartFadesProvider) -> None:
-    """Model initialization wires the expected local and third-party components."""
-    beat_model = Mock()
-    original_beat_module = beat_model.model
-    quantized_beat_module = Mock()
-    beat_post_processor = Mock()
-    skey_vqt, skey_chromanet, skey_crop = Mock(), Mock(), Mock()
-    spectral_centroid = Mock()
-    firered_model = Mock()
-    cmvn_means = np.zeros(FIRERED_MEL_BINS, dtype=np.float64)
-    cmvn_inverse_std = np.ones(FIRERED_MEL_BINS, dtype=np.float64)
-
+@pytest.mark.asyncio
+async def test_initialize_models_uses_expected_components(provider: SmartFadesProvider) -> None:
+    """Model initialization wires the ONNX worker and pure-NumPy components."""
     with (
         patch(
-            "music_assistant.providers.smart_fades.provider.Spect2Frames",
-            return_value=beat_model,
-        ) as spect2frames,
-        patch(
-            "music_assistant.providers.smart_fades.provider.torch.ao.quantization.quantize_dynamic",
-            return_value=quantized_beat_module,
-        ) as quantize_dynamic,
-        patch(
-            "music_assistant.providers.smart_fades.provider.DBNDownBeatTracker",
-            return_value=beat_post_processor,
-        ),
-        patch(
-            "music_assistant.providers.smart_fades.provider.load_skey_components",
-            return_value=(skey_vqt, skey_chromanet, skey_crop),
-        ),
-        patch(
-            "music_assistant.providers.smart_fades.provider.SpectralCentroid",
-            return_value=spectral_centroid,
-        ),
-        patch(
-            "music_assistant.providers.smart_fades.provider.load_firered_components",
-            return_value=(firered_model, cmvn_means, cmvn_inverse_std),
-        ),
+            "music_assistant.providers.smart_fades.provider.MLWorkerClient.call",
+            new=AsyncMock(return_value=({"status": "ready"}, {})),
+        ) as worker_call,
     ):
-        models = provider._initialize_models()
+        await provider._load_models()
 
-    spect2frames.assert_called_once_with(checkpoint_path="small0", device="cpu")
-    quantize_dynamic.assert_called_once_with(
-        original_beat_module,
-        {torch.nn.Linear},
-        dtype=torch.qint8,
-    )
-    assert beat_model.model is quantized_beat_module
-    assert models.beat_this is beat_model
-    assert models.beat_this_post_processor is beat_post_processor
-    assert models.skey_vqt is skey_vqt
-    assert models.skey_chromanet is skey_chromanet
-    assert models.skey_crop is skey_crop
-    assert models.spectral_centroid is spectral_centroid
-    assert models.firered is firered_model
-    assert models.firered_cmvn_means is cmvn_means
-    assert models.firered_cmvn_inverse_std is cmvn_inverse_std
+    worker_call.assert_awaited_once()
+    assert provider._models is not None
+    assert provider._models.worker is not None
+    assert provider._models.firered_cmvn_means.shape == (FIRERED_MEL_BINS,)
+    assert provider._models.firered_cmvn_inverse_std.shape == (FIRERED_MEL_BINS,)
+    provider._free_models()
+    assert provider._models is None
 
 
 def test_free_models_releases_the_whole_set(provider: SmartFadesProvider) -> None:

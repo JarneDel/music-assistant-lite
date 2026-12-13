@@ -1,34 +1,62 @@
 """
 Out-of-process probe that verifies the CPU can execute on-device ML inference.
 
-Run as a short-lived subprocess by ``helpers.util.verify_cpu_supports_ml_inference()``; the
-process exit code carries the verdict. Running the inference here, in a throwaway process,
-means a CPU that faults on the vector instructions torch emits (common on virtual machines
-that do not pass the host CPU through) crashes only this probe -- never the server.
+Run as a short-lived subprocess by ``helpers.util.verify_cpu_supports_ml_inference()``;
+the process exit code carries the verdict. In music-assistant-lite we probe
+ONNX Runtime first (lightweight, ~60 MiB) instead of PyTorch (~260 MiB), falling
+back to PyTorch only if onnxruntime is not installed.
 """
 
 from __future__ import annotations
 
-# Exit codes interpreted by the parent. A clean "no AVX2" rejection is distinct from a
-# native crash (which the parent sees as a negative, signal-valued return code) and from
-# any other exit (which the parent treats as inconclusive and lets through).
 PROBE_CAPABLE = 0
 PROBE_NO_AVX2 = 10
 
 
+def _probe_onnxruntime() -> int:
+    """Verify ONNX Runtime CPU execution works without illegal-instruction faults."""
+    # Run a tiny real bundled ONNX model (FireRed AED) if present, else verify ORT init.
+    from pathlib import Path  # noqa: PLC0415
+
+    import numpy as np  # noqa: PLC0415
+    import onnxruntime as ort  # noqa: PLC0415
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    opts.enable_cpu_mem_arena = False
+
+    firered_onnx = (
+        Path(__file__).resolve().parents[1]
+        / "providers"
+        / "smart_fades"
+        / "resources"
+        / "firered_aed.onnx"
+    )
+    if firered_onnx.is_file():
+        sess = ort.InferenceSession(
+            str(firered_onnx),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        dummy = np.zeros((1, 8, 80), dtype=np.float32)
+        sess.run(None, {"features": dummy})
+    return PROBE_CAPABLE
+
+
 def run_probe() -> int:
     """Run representative inference kernels and return the verdict exit code."""
+    try:
+        return _probe_onnxruntime()
+    except ImportError:
+        pass
+
     import torch  # noqa: PLC0415
 
     if torch.backends.cpu.get_cpu_capability() in ("DEFAULT", "NO AVX"):
         return PROBE_NO_AVX2
 
-    # Exercise the kernel families the analysis providers depend on -- a BLAS matmul, an
-    # FFT, a convolution and an fbgemm-quantized matmul (the path most likely to use an
-    # instruction a VM masks) -- on tiny tensors. The cost is the torch import, not the math.
     torch.set_num_threads(1)
-    # Prefer fbgemm -- the x86 quantized backend the analysis models use and the one most
-    # likely to hit a masked instruction -- and fall back to qnnpack on ARM.
     for engine in ("fbgemm", "qnnpack"):
         if engine in torch.backends.quantized.supported_engines:
             torch.backends.quantized.engine = engine

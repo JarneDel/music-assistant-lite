@@ -412,56 +412,42 @@ class AudioAnalysisController(AudioAnalysisDatabaseMixin):
         """
         Configure the on-device inference runtime for analysis (process-wide, applied once).
 
-        Torch-backed analysis providers call this at the start of their handle_async_init,
-        before loading their models.
+        Analysis providers call this at the start of their handle_async_init. In
+        music-assistant-lite, ML inference runs inside isolated ONNX Runtime worker
+        subprocesses, so we never eagerly import ``torch`` in the main server process.
         """
         if self._inference_runtime_configured:
             return
-        # Lazy import: only torch-backed providers call this, so a host running no such
-        # provider never imports torch. Running before the first model load also lets
-        # set_num_interop_threads take effect (only settable before the first op).
-        import torch  # noqa: PLC0415
+        import sys  # noqa: PLC0415
 
         budget = self._aa_thread_budget()
-        torch.set_num_threads(budget)
-        with contextlib.suppress(RuntimeError):
-            # set_num_interop_threads can only be called before the first torch op
-            torch.set_num_interop_threads(1)
-        # torch.set_num_threads only governs torch's own ops. The per-block librosa/numpy
-        # feature extraction runs through the native BLAS pool (OpenBLAS), which is capped to
-        # the same budget from the environment at process start (cap_native_thread_pools);
-        # it cannot be capped from here without deadlocking against a concurrent import.
+        torch_mod = sys.modules.get("torch")
         arm = is_arm()
-        if arm:
-            # NNPACK frequently fails to initialize on ARM SBCs (e.g. Raspberry Pi); torch
-            # then re-logs "Could not initialize NNPACK" to stderr on every conv op. The fp32
-            # conv fallback is used on those hosts regardless, so disabling it only removes
-            # the log spam.
+        if torch_mod is not None:
+            torch_mod.set_num_threads(budget)
             with contextlib.suppress(RuntimeError):
-                torch.backends.nnpack.set_flags(False)  # type: ignore[no-untyped-call]
+                torch_mod.set_num_interop_threads(1)
+            if arm:
+                with contextlib.suppress(RuntimeError):
+                    torch_mod.backends.nnpack.set_flags(False)
         # Cap concurrent analysis offloads to half the cores so analysis (live or background)
-        # never occupies the whole box and starves playback/the host — slow and steady on any
-        # machine. Applies to every host; honored by AudioAnalysisProvider._run_offloaded.
+        # never occupies the whole box and starves playback/the host.
         concurrency_cap = max(1, self._cpu_count() // 2)
         self.analysis_semaphore = InstrumentedSemaphore(concurrency_cap)
         self.analysis_solo_lock = asyncio.Lock()
-        # Niced pool sized to the idle cap plus headroom; the semaphore and solo lock bound
-        # how many of its threads run at once.
         self.analysis_executor = ThreadPoolExecutor(
-            max_workers=max(2, self._cpu_count()),
+            max_workers=max(2, min(concurrency_cap + 1, 4)),
             thread_name_prefix="analysis",
             initializer=_nice_analysis_worker,
         )
         self.logger.info(
-            "AudioAnalysis runtime: torch intra=%d interop=%d, blas<=%s, "
-            "analysis concurrency<=%d (1 while a player streams), nnpack=%s",
-            torch.get_num_threads(),
-            torch.get_num_interop_threads(),
+            "AudioAnalysis runtime: onnx/worker threads<=%d, blas<=%s, "
+            "analysis concurrency<=%d (1 while a player streams), torch_in_main=%s",
+            budget,
             os.environ.get("OPENBLAS_NUM_THREADS", "uncapped"),
             concurrency_cap,
-            "off" if arm else "on",
+            torch_mod is not None,
         )
-        # Only mark done once configuration actually succeeded, so a failure retries.
         self._inference_runtime_configured = True
 
     @property

@@ -9,15 +9,16 @@ Copyright 2026 Xiaohongshu. Licensed under Apache-2.0.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import kaldi_native_fbank as knf
 import numpy as np
-import numpy.typing as npt
-import torch
-from torch import nn
-from torch.nn import functional
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    import numpy.typing as npt
 
 FIRERED_SAMPLE_RATE = 16000
 FIRERED_FRAME_DURATION = 0.1
@@ -28,6 +29,7 @@ FIRERED_MAX_INFERENCE_FRAMES = 30_000
 # Covers the eight-layer FSMN receptive field in both directions.
 FIRERED_INFERENCE_CONTEXT_FRAMES = 160
 
+_ONNX_MODEL_PATH = Path(__file__).parent / "resources" / "firered_aed.onnx"
 _MODEL_PATH = Path(__file__).parent / "resources" / "firered_aed.pt"
 _CMVN_PATH = Path(__file__).parent / "resources" / "firered_aed_cmvn.npz"
 
@@ -95,14 +97,112 @@ class FireRedFbank:
         return normalized.astype(np.float32)
 
 
+def load_firered_cmvn() -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Load the fixed FireRed AED CMVN statistics without importing any ML runtime."""
+    with np.load(_CMVN_PATH) as cmvn:
+        means = cmvn["means"].astype(np.float64)
+        inverse_std = cmvn["inverse_std"].astype(np.float64)
+    if means.shape != (FIRERED_MEL_BINS,) or inverse_std.shape != (FIRERED_MEL_BINS,):
+        raise RuntimeError("invalid FireRed AED CMVN resource")
+    return means, inverse_std
+
+
 def load_firered_components(
     device: str = "cpu",
-) -> tuple[nn.Module, npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    intra_threads: int = 1,
+) -> tuple[Any, npt.NDArray[np.float64], npt.NDArray[np.float64]]:
     """
-    Load the FireRed AED model and fixed CMVN statistics.
+    Load the FireRed AED ONNX session (or PyTorch fallback) and fixed CMVN statistics.
 
-    :param device: Device used for model inference.
+    :param device: Device used for model inference (CPU for ONNX Runtime).
+    :param intra_threads: Intra-op thread count for ONNX Runtime.
     """
+    means, inverse_std = load_firered_cmvn()
+    if _ONNX_MODEL_PATH.is_file():
+        import onnxruntime as ort  # noqa: PLC0415
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = max(1, intra_threads)
+        opts.inter_op_num_threads = 1
+        opts.enable_cpu_mem_arena = False
+        session = ort.InferenceSession(
+            str(_ONNX_MODEL_PATH),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        return session, means, inverse_std
+    return load_firered_torch_components(device=device)
+
+
+def load_firered_torch_components(
+    device: str = "cpu",
+) -> tuple[Any, npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """Load the original PyTorch FireRed AED model (used by ONNX export & parity tests)."""
+    import torch  # noqa: PLC0415
+    from torch import nn  # noqa: PLC0415
+    from torch.nn import functional  # noqa: PLC0415
+
+    class _Fsmn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lookback_filter = nn.Conv1d(
+                128, 128, kernel_size=20, padding=19, groups=128, bias=False
+            )
+            self.lookahead_filter = nn.Conv1d(
+                128, 128, kernel_size=20, padding=19, groups=128, bias=False
+            )
+
+        def forward(self, features: torch.Tensor) -> torch.Tensor:
+            transposed = features.permute(0, 2, 1).contiguous()
+            lookback: torch.Tensor = self.lookback_filter(transposed)[:, :, :-19]
+            memory: torch.Tensor = transposed + lookback
+            if features.size(1) > 1:
+                lookahead: torch.Tensor = self.lookahead_filter(transposed)
+                memory += functional.pad(lookahead[:, :, 20:], (0, 1))
+            return memory.permute(0, 2, 1).contiguous()
+
+    class _DfsmnBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Sequential(nn.Linear(128, 256), nn.ReLU(), nn.Dropout(0.05))
+            self.fc2 = nn.Linear(256, 128, bias=False)
+            self.fsmn = _Fsmn()
+
+        def forward(self, features: torch.Tensor) -> torch.Tensor:
+            hidden: torch.Tensor = self.fc1(features)
+            projection: torch.Tensor = self.fc2(hidden)
+            memory: torch.Tensor = self.fsmn(projection)
+            return features + memory
+
+    class _Dfsmn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = nn.Sequential(
+                nn.Linear(FIRERED_MEL_BINS, 256), nn.ReLU(), nn.Dropout(0.05)
+            )
+            self.fc2 = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Dropout(0.05))
+            self.fsmn1 = _Fsmn()
+            self.fsmns = nn.ModuleList([_DfsmnBlock() for _ in range(7)])
+            self.dnns = nn.Sequential(nn.Linear(128, 256), nn.ReLU(), nn.Dropout(0.05))
+
+        def forward(self, features: torch.Tensor) -> torch.Tensor:
+            memory = self.fsmn1(self.fc2(self.fc1(features)))
+            for block in self.fsmns:
+                memory = block(memory)
+            output: torch.Tensor = self.dnns(memory)
+            return output
+
+    class _FireRedAedModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.dfsmn = _Dfsmn()
+            self.out = nn.Linear(256, FIRERED_OUTPUT_CLASSES)
+
+        def forward(self, features: torch.Tensor) -> torch.Tensor:
+            hidden: torch.Tensor = self.dfsmn(features)
+            logits: torch.Tensor = self.out(hidden)
+            return torch.sigmoid(logits)
+
     model = _FireRedAedModel().to(device)
     state_dict = torch.load(_MODEL_PATH, map_location=device, weights_only=True)
     model.load_state_dict(state_dict, strict=True)
@@ -113,11 +213,7 @@ def load_firered_components(
             f"invalid FireRed AED parameter count: {parameter_count} "
             f"(expected {FIRERED_PARAMETER_COUNT})"
         )
-    with np.load(_CMVN_PATH) as cmvn:
-        means = cmvn["means"].astype(np.float64)
-        inverse_std = cmvn["inverse_std"].astype(np.float64)
-    if means.shape != (FIRERED_MEL_BINS,) or inverse_std.shape != (FIRERED_MEL_BINS,):
-        raise RuntimeError("invalid FireRed AED CMVN resource")
+    means, inverse_std = load_firered_cmvn()
     return model, means, inverse_std
 
 
@@ -151,28 +247,34 @@ def split_firered_features(
 
 
 def infer_firered_chunk(
-    model: nn.Module,
+    model: Any,
     features: npt.NDArray[np.float32],
     device: str = "cpu",
 ) -> npt.NDArray[np.float32]:
     """
-    Run one FireRed AED model call.
+    Run one FireRed AED model call (ONNX Runtime InferenceSession or PyTorch/mock fallback).
 
-    :param model: Loaded FireRed AED model.
+    :param model: Loaded FireRed AED ONNX session or callable PyTorch model.
     :param features: Feature chunk shaped ``(frames, 80)``.
-    :param device: Device used for model inference.
+    :param device: Device used for PyTorch fallback inference.
     """
     if features.ndim != 2 or features.shape[1] != FIRERED_MEL_BINS:
         raise ValueError("invalid FireRed feature shape")
     if not len(features):
         return np.empty((0, FIRERED_OUTPUT_CLASSES), dtype=np.float32)
-    tensor = torch.from_numpy(features).unsqueeze(0).to(device)
-    with torch.inference_mode():
-        probabilities = model(tensor)
-    result: npt.NDArray[np.float32] = np.asarray(
-        probabilities.squeeze(0).cpu().numpy(),
-        dtype=np.float32,
-    )
+
+    if hasattr(model, "run") and hasattr(model, "get_inputs"):
+        inp = np.ascontiguousarray(features[np.newaxis, :, :], dtype=np.float32)
+        raw_out = model.run(None, {"features": inp})[0]
+        result: npt.NDArray[np.float32] = np.asarray(raw_out[0], dtype=np.float32)
+    else:
+        import torch  # noqa: PLC0415
+
+        tensor = torch.from_numpy(features).unsqueeze(0).to(device)
+        with torch.inference_mode():
+            probabilities = model(tensor)
+        result = np.asarray(probabilities.squeeze(0).cpu().numpy(), dtype=np.float32)
+
     if result.shape != (len(features), FIRERED_OUTPUT_CLASSES):
         raise RuntimeError("invalid FireRed AED output shape")
     return result
@@ -221,85 +323,3 @@ def vocal_activity_probabilities(
         dtype=np.float32,
     )
     return result
-
-
-class _FireRedAedModel(nn.Module):
-    """FireRed AED detection model."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.dfsmn = _Dfsmn()
-        self.out = nn.Linear(256, FIRERED_OUTPUT_CLASSES)
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        """Return speech, singing, and music probabilities."""
-        hidden: torch.Tensor = self.dfsmn(features)
-        logits: torch.Tensor = self.out(hidden)
-        return torch.sigmoid(logits)
-
-
-class _Dfsmn(nn.Module):
-    """Deep feedforward sequential memory network used by FireRed AED."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.fc1 = nn.Sequential(nn.Linear(FIRERED_MEL_BINS, 256), nn.ReLU(), nn.Dropout(0.05))
-        self.fc2 = nn.Sequential(nn.Linear(256, 128), nn.ReLU(), nn.Dropout(0.05))
-        self.fsmn1 = _Fsmn()
-        self.fsmns = nn.ModuleList([_DfsmnBlock() for _ in range(7)])
-        self.dnns = nn.Sequential(nn.Linear(128, 256), nn.ReLU(), nn.Dropout(0.05))
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        memory = self.fsmn1(self.fc2(self.fc1(features)))
-        for block in self.fsmns:
-            memory = block(memory)
-        output: torch.Tensor = self.dnns(memory)
-        return output
-
-
-class _DfsmnBlock(nn.Module):
-    """Residual DFSMN block."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.fc1 = nn.Sequential(nn.Linear(128, 256), nn.ReLU(), nn.Dropout(0.05))
-        self.fc2 = nn.Linear(256, 128, bias=False)
-        self.fsmn = _Fsmn()
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        hidden: torch.Tensor = self.fc1(features)
-        projection: torch.Tensor = self.fc2(hidden)
-        memory: torch.Tensor = self.fsmn(projection)
-        return features + memory
-
-
-class _Fsmn(nn.Module):
-    """Depthwise bidirectional memory block."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.lookback_filter = nn.Conv1d(
-            128,
-            128,
-            kernel_size=20,
-            padding=19,
-            groups=128,
-            bias=False,
-        )
-        self.lookahead_filter = nn.Conv1d(
-            128,
-            128,
-            kernel_size=20,
-            padding=19,
-            groups=128,
-            bias=False,
-        )
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        transposed = features.permute(0, 2, 1).contiguous()
-        lookback: torch.Tensor = self.lookback_filter(transposed)[:, :, :-19]
-        memory: torch.Tensor = transposed + lookback
-        if features.size(1) > 1:
-            lookahead: torch.Tensor = self.lookahead_filter(transposed)
-            memory += functional.pad(lookahead[:, :, 20:], (0, 1))
-        return memory.permute(0, 2, 1).contiguous()

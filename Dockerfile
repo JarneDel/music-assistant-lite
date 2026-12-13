@@ -160,12 +160,16 @@ EXPOSE 8095
 WORKDIR $VIRTUAL_ENV
 
 # Entrypoint script that enables jemalloc for the main process only.
-# MALLOC_CONF enables jemalloc's background thread so freed pages are returned to
-# the OS while the process is idle; without it an idle server holds onto the peak
-# RSS reached during startup (db migration, provider setup, metadata, image decode).
+# MALLOC_CONF caps arenas to 2 (Python is GIL-bound; jemalloc's default 4*ncpu
+# arenas waste ~4 MiB per thread) and enables faster decay so freed pages return
+# promptly to the OS. Native BLAS/OpenMP pools are capped so numpy never spawns
+# one thread per host core.
 RUN printf '#!/bin/sh\n\
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-2}"\n\
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"\n\
+export MKL_NUM_THREADS="${MKL_NUM_THREADS:-2}"\n\
 for path in /usr/lib/*/libjemalloc.so.2; do\n\
-    [ -f "$path" ] && export LD_PRELOAD="$path" MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000" && break\n\
+    [ -f "$path" ] && export LD_PRELOAD="$path" MALLOC_CONF="background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:1000,narenas:2" && break\n\
 done\n\
 exec mass "$@"\n' > /usr/local/bin/entrypoint.sh && chmod +x /usr/local/bin/entrypoint.sh
 

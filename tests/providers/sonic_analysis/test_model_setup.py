@@ -148,17 +148,17 @@ async def test_load_failure_propagates() -> None:
 
 @pytest.mark.asyncio
 async def test_load_is_offloaded_to_a_thread() -> None:
-    """The download and model build must run off the event loop."""
+    """The download and model build must run off the event loop via _load_clap_async."""
     provider = _make_provider()
 
-    with patch(
-        "music_assistant.providers.sonic_analysis.asyncio.to_thread",
+    with patch.object(
+        provider,
+        "_load_clap_async",
         new=AsyncMock(return_value=_fake_models()),
-    ) as to_thread_mock:
+    ) as load_mock:
         await provider.handle_async_init()
 
-    # ``==`` not ``is``: each attribute access yields a fresh bound-method object.
-    assert to_thread_mock.call_args.args[0] == provider._load_clap
+    load_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -187,8 +187,9 @@ async def test_slow_load_fails_setup_but_keeps_running() -> None:
 
     with (
         patch("music_assistant.providers.sonic_analysis.MODEL_SETUP_GRACE_SECONDS", 0.05),
-        patch(
-            "music_assistant.providers.sonic_analysis.asyncio.to_thread",
+        patch.object(
+            SonicAnalysisProvider,
+            "_load_clap_async",
             new=lambda *_a: asyncio.Event().wait(),
         ),
         pytest.raises(SetupFailedError) as exc_info,
@@ -217,7 +218,7 @@ async def test_retry_joins_the_running_load_and_gets_its_result() -> None:
         await release.wait()
         return models
 
-    with patch("music_assistant.providers.sonic_analysis.asyncio.to_thread", new=_blocked_load):
+    with patch.object(SonicAnalysisProvider, "_load_clap_async", new=_blocked_load):
         first = _make_provider(mass)
         with (
             patch("music_assistant.providers.sonic_analysis.MODEL_SETUP_GRACE_SECONDS", 0.05),

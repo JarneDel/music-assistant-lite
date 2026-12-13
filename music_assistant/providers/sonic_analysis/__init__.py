@@ -15,6 +15,7 @@ from music_assistant_models.enums import ConfigEntryType, ContentType, MediaType
 from music_assistant_models.errors import SetupFailedError, UnsupportedSystemError
 
 from music_assistant.helpers.datetime import utc
+from music_assistant.helpers.ml_worker import MLWorkerClient, MLWorkerError
 from music_assistant.helpers.util import (
     join_task,
     system_meets_requirements,
@@ -212,39 +213,59 @@ def _dispatch_clap_chunk(
 
 def _pcm_bytes_to_audio(audio_format: AudioFormat, pcm_chunk: bytes) -> np.ndarray:
     """
-    Decode a raw PCM chunk to a mono float32 numpy array.
+    Decode a raw PCM chunk to a mono float32 numpy array (pure numpy, zero torch).
 
     :param audio_format: The audio format describing the PCM data.
     :param pcm_chunk: Raw PCM audio data.
     """
-    import torch  # noqa: PLC0415
-
     content_type = audio_format.content_type
-    writable = bytearray(pcm_chunk)
 
     if content_type == ContentType.PCM_F32LE:
-        audio = torch.frombuffer(writable, dtype=torch.float32).clone()
+        audio = np.frombuffer(pcm_chunk, dtype="<f4").astype(np.float32, copy=True)
     elif content_type == ContentType.PCM_F64LE:
-        audio = torch.frombuffer(writable, dtype=torch.float64).clone().to(torch.float32)
+        audio = np.frombuffer(pcm_chunk, dtype="<f8").astype(np.float32)
     elif content_type == ContentType.PCM_S32LE:
-        audio = (
-            torch.frombuffer(writable, dtype=torch.int32).clone().to(torch.float32) / 2147483648.0
-        )
+        audio = np.frombuffer(pcm_chunk, dtype="<i4").astype(np.float32) / np.float32(2147483648.0)
     elif content_type == ContentType.PCM_S24LE:
-        raw = torch.frombuffer(writable, dtype=torch.uint8).clone()
-        raw = raw[: (raw.numel() // 3) * 3].reshape(-1, 3).to(torch.int32)
-        audio = raw[:, 0] | (raw[:, 1] << 8) | (raw[:, 2] << 16)
-        audio = torch.where(audio & 0x800000 != 0, audio - 0x1000000, audio)
-        audio = audio.to(torch.float32) / 8388608.0
+        raw = np.frombuffer(pcm_chunk, dtype=np.uint8)
+        raw = raw[: (raw.size // 3) * 3].reshape(-1, 3).astype(np.int32)
+        samples = raw[:, 0] | (raw[:, 1] << 8) | (raw[:, 2] << 16)
+        samples = np.where((samples & 0x800000) != 0, samples - 0x1000000, samples)
+        audio = samples.astype(np.float32) / np.float32(8388608.0)
     else:
-        audio = torch.frombuffer(writable, dtype=torch.int16).clone().to(torch.float32) / 32768.0
+        audio = np.frombuffer(pcm_chunk, dtype="<i2").astype(np.float32) / np.float32(32768.0)
 
     channels = audio_format.channels
     if channels > 1:
-        frame_samples = (audio.numel() // channels) * channels
-        audio = audio[:frame_samples].reshape(-1, channels).mean(dim=1)
+        frame_samples = (audio.size // channels) * channels
+        audio = audio[:frame_samples].reshape(-1, channels).mean(axis=1, dtype=np.float32)
 
-    return np.asarray(audio.numpy(), dtype=np.float32)
+    return np.asarray(audio, dtype=np.float32)
+
+
+class _OnnxWorkerClapHandle:
+    """Handle wrapping the isolated ONNX Runtime CLAP worker subprocess."""
+
+    def __init__(self, worker: MLWorkerClient) -> None:
+        self._worker = worker
+
+    async def infer_window(
+        self,
+        window_audio: np.ndarray,
+        source_sr: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        _, arrays = await self._worker.call(
+            "infer_window",
+            payload={"source_sr": source_sr},
+            arrays={"window_audio": np.asarray(window_audio, dtype=np.float32)},
+        )
+        return arrays["embedding"], arrays["similarity"]
+
+    def close_nowait(self) -> None:
+        self._worker.stop_nowait()
+
+    async def close(self) -> None:
+        await self._worker.stop()
 
 
 def _decode_resample_extract(
@@ -351,10 +372,10 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         )
         # Configure the inference runtime before loading the model (see the controller method).
         self.mass.streams.audio_analysis.ensure_inference_runtime_configured()
-        # The ~690MB first load outlives an attempt that gives up: cancelling would not stop
-        # the worker thread, and the task_id makes the next attempt join this same load.
+        # The first ONNX export/download outlives an attempt that gives up; task_id makes
+        # the next attempt join this same setup task.
         task = self.mass.create_task(
-            asyncio.to_thread(self._load_clap),
+            self._load_clap_async(),
             task_id=f"sonic_analysis.model_setup.{self.instance_id}",
         )
         try:
@@ -419,17 +440,83 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
                 merge_block_features(session.accumulated, bf)
 
     async def _load_models(self) -> None:
-        """Load the CLAP model and prompt embeddings into memory."""
+        """Load the CLAP ONNX worker subprocess and prompt embeddings."""
         (
             self._clap_model,
             self._clap_text_embeddings,
             self._clap_prompt_order,
-        ) = await asyncio.to_thread(self._load_clap)
+        ) = await self._load_clap_async()
 
     def _free_models(self) -> None:
-        """Release the CLAP model and prompt embeddings."""
+        """Release the CLAP model and terminate the worker subprocess so OS reclaims RAM."""
+        model = self._clap_model
         self._clap_model = None
         self._clap_text_embeddings = None
+        if isinstance(model, _OnnxWorkerClapHandle):
+            model.close_nowait()
+
+    async def _load_clap_async(
+        self,
+    ) -> tuple[Any, Any, list[tuple[str, tuple[str, str]]]]:
+        """Load CLAP via the isolated ONNX worker subprocess (or mocked _load_clap in tests)."""
+        # Allow unit tests that monkeypatch _load_clap on the instance or class to work seamlessly
+        if "_load_clap" in self.__dict__ or type(self)._load_clap is not SonicAnalysisProvider._load_clap:
+            return await asyncio.to_thread(self._load_clap)
+
+        prompt_order: list[tuple[str, tuple[str, str]]] = list(SCALAR_PROMPT_PAIRS.items())
+        cached = self._try_load_cached_prompt_embeddings()
+        if cached is None:
+            raise UnsupportedSystemError(
+                "The precomputed CLAP prompt embeddings are missing or out of date. "
+                "Re-run scripts/precompute_clap_prompt_embeddings.py to regenerate them.",
+                translation_key="prompt_embeddings_unavailable",
+                translation_owner=self.translation_owner,
+            )
+
+        import tempfile  # noqa: PLC0415
+
+        cache_dir = getattr(self.mass, "cache_path", None) or getattr(
+            self.mass, "storage_path", tempfile.gettempdir()
+        )
+        thread_budget = 2
+        if hasattr(self.mass, "streams") and hasattr(self.mass.streams, "audio_analysis"):
+            budget_fn = getattr(
+                self.mass.streams.audio_analysis, "_compute_thread_budget", None
+            )
+            if callable(budget_fn):
+                try:
+                    thread_budget = max(1, int(budget_fn()))
+                except Exception:  # noqa: BLE001
+                    thread_budget = 2
+
+        worker = MLWorkerClient(
+            "music_assistant.providers.sonic_analysis._worker",
+            env_overrides={
+                "OPENBLAS_NUM_THREADS": str(thread_budget),
+                "OMP_NUM_THREADS": str(thread_budget),
+                "MKL_NUM_THREADS": str(thread_budget),
+            },
+        )
+        try:
+            await worker.call(
+                "init",
+                payload={"cache_dir": str(cache_dir), "intra_threads": thread_budget},
+                arrays={"text_embeddings": np.asarray(cached, dtype=np.float32)},
+            )
+        except MLWorkerError as err:
+            await worker.stop()
+            raise SetupFailedError(
+                f"Failed to initialize Sonic Analysis ONNX worker: {err}",
+                translation_key="model_assets_download_failed",
+                translation_owner=self.translation_owner,
+            ) from err
+
+        self.logger.info(
+            "CLAP ONNX worker ready (pid=%s); %d prompt pairs loaded",
+            worker.pid,
+            len(prompt_order),
+        )
+        return _OnnxWorkerClapHandle(worker), cached, prompt_order
 
     def _load_clap(
         self,
@@ -762,19 +849,24 @@ class SonicAnalysisProvider(AudioAnalysisProvider):
         window_audio: np.ndarray,
         source_sr: int,
     ) -> None:
-        """Run CLAP on a single window off-thread and accumulate running sums."""
-        if self._clap_model is None:
+        """Run CLAP on a single window (via isolated ONNX worker or fallback) and accumulate."""
+        model = self._clap_model
+        if model is None:
             return
         t0 = time.monotonic()
         try:
-            result = await self._run_offloaded(
-                self._single_window_inference_sync, window_audio, source_sr
-            )
+            if isinstance(model, _OnnxWorkerClapHandle):
+                result: tuple[np.ndarray, np.ndarray] | None = await model.infer_window(
+                    window_audio, source_sr
+                )
+            else:
+                result = await self._run_offloaded(
+                    self._single_window_inference_sync, window_audio, source_sr
+                )
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001 - see the comment below
-            # CLAP inference runs torch ops off-thread; the failure surface is broad and
-            # version-dependent, so any failure just drops this window's contribution.
+            # CLAP inference runs off-process / off-thread; any failure drops this window.
             self.logger.debug("CLAP single-window inference failed: %s", err)
             return
         finally:

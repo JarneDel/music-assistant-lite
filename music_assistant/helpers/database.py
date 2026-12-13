@@ -168,38 +168,29 @@ def get_sqlite_memory_settings() -> tuple[int, int]:
     """
     Return (cache_size_kib, mmap_size_bytes) scaled to available system memory.
 
-    The page cache is a per-connection ceiling that is filled lazily, so a small database
-    never consumes a large ceiling. Hosts with ample RAM keep the previous generous values
-    (and a much bigger cache on very large hosts) so performance is unaffected — only memory-
-    constrained devices are scaled down. Returns the generous defaults when memory is
-    unknown (e.g. Windows), so those hosts fail open to full performance.
+    In music-assistant-lite, ceilings are intentionally conservative so multiple
+    SQLite connections (library, audio_analysis, cache, auth) never balloon RSS
+    or map hundreds of MB into cgroup file memory. Override with
+    ``MASS_SQLITE_CACHE_KIB`` and ``MASS_SQLITE_MMAP_MB`` if needed.
     """
-    # imported lazily to keep this low-level helper free of the heavier util import chain
     from music_assistant.helpers.util import get_total_system_memory  # noqa: PLC0415
 
-    # SQLite caps mmap_size at its build-time SQLITE_MAX_MMAP_SIZE (~2GiB), so the previous
-    # 30GB request was already effectively ~2GiB. We keep that ceiling on capable hosts and
-    # only request less on memory-constrained devices (where a large DB would otherwise map
-    # most of the file into reclaimable RSS). The page cache is the only fast path for the
-    # part of a database beyond that ~2GiB window, so hosts with lots of RAM get a much larger
-    # cache to keep a very large library hot.
-    gib = 1024**3
+    mib = 1024 * 1024
     total_ram_gb = get_total_system_memory()
-    if total_ram_gb >= 16.0:
-        # very large host: cache enough to keep a multi-GB library hot in memory
-        return 1024000, 2 * gib
-    if total_ram_gb >= 12.0:
-        return 512000, 2 * gib
     if total_ram_gb >= 8.0:
-        # plenty of RAM: favour performance with a larger page cache
-        return 128000, 2 * gib
-    if total_ram_gb == 0.0 or total_ram_gb >= 4.0:
-        # unknown (fail open) or capable: keep the previous 64MB cache and ~2GiB mmap ceiling
-        return 64000, 2 * gib
-    if total_ram_gb >= 2.0:
-        return 32000, gib
-    # memory-constrained device: keep each connection's footprint small
-    return 16000, 256 * 1024 * 1024
+        cache_kib, mmap_bytes = 32000, 128 * mib
+    elif total_ram_gb == 0.0 or total_ram_gb >= 4.0:
+        cache_kib, mmap_bytes = 16000, 64 * mib
+    elif total_ram_gb >= 2.0:
+        cache_kib, mmap_bytes = 12000, 32 * mib
+    else:
+        cache_kib, mmap_bytes = 8000, 16 * mib
+
+    if env_cache := os.environ.get("MASS_SQLITE_CACHE_KIB"):
+        cache_kib = max(1000, int(env_cache))
+    if env_mmap := os.environ.get("MASS_SQLITE_MMAP_MB"):
+        mmap_bytes = max(0, int(env_mmap)) * mib
+    return cache_kib, mmap_bytes
 
 
 class DatabaseConnection:

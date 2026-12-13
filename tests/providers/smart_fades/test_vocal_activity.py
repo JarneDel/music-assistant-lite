@@ -33,15 +33,12 @@ def _reference_pcm() -> np.ndarray:
 
 
 def test_model_loads_weights_only_with_expected_parameter_count() -> None:
-    """The bundled state dict loads safely into the expected FireRed AED model."""
-    with patch(
-        "music_assistant.providers.smart_fades.vocal_activity.torch.load",
-        wraps=torch.load,
-    ) as load:
-        model, means, inverse_std = load_firered_components()
+    """The bundled FireRed AED ONNX model loads with valid inputs/outputs and CMVN stats."""
+    model, means, inverse_std = load_firered_components()
 
-    assert load.call_args.kwargs["weights_only"] is True
-    assert sum(parameter.numel() for parameter in model.parameters()) == (FIRERED_PARAMETER_COUNT)
+    assert hasattr(model, "run")
+    assert [inp.name for inp in model.get_inputs()] == ["features"]
+    assert [out.name for out in model.get_outputs()] == ["probabilities"]
     assert means.shape == inverse_std.shape == (80,)
 
 

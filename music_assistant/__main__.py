@@ -284,7 +284,13 @@ def main() -> None:
 
     async def run_mass() -> None:
         loop = asyncio.get_running_loop()
-        loop.set_default_executor(ThreadPoolExecutor(max_workers=32))
+        max_workers = int(
+            os.environ.get(
+                "MASS_EXECUTOR_THREADS",
+                str(min(16, max(8, (os.cpu_count() or 4) * 2))),
+            )
+        )
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=max_workers))
         activate_log_queue_handler()
         loop.set_exception_handler(_global_loop_exception_handler)
 

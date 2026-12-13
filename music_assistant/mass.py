@@ -1865,17 +1865,26 @@ class MusicAssistant:
         )
 
     async def __load_provider_manifests(self) -> None:
-        """Preload all available provider manifest files."""
+        """Preload all available provider manifest files without saturating the thread pool."""
+
+        def _discover_manifest_dirs() -> list[tuple[str, str]]:
+            found: list[tuple[str, str]] = []
+            for dir_str in os.listdir(PROVIDERS_PATH):
+                if dir_str.startswith("."):
+                    continue
+                if dir_str.startswith("_") and not self.dev_mode:
+                    continue
+                dir_path = os.path.join(PROVIDERS_PATH, dir_str)
+                if not os.path.isdir(dir_path):
+                    continue
+                if os.path.isfile(os.path.join(dir_path, "manifest.json")):
+                    found.append((dir_str, dir_path))
+            return found
+
+        sem = asyncio.Semaphore(4)
 
         async def load_provider_manifest(provider_domain: str, provider_path: str) -> None:
-            """Preload all available provider manifest files."""
-            # get files in subdirectory
-            for file_str in await asyncio.to_thread(os.listdir, provider_path):  # noqa: PTH208, RUF100
-                file_path = os.path.join(provider_path, file_str)
-                if not await isfile(file_path):
-                    continue
-                if file_str != "manifest.json":
-                    continue
+            async with sem:
                 try:
                     await self._load_provider_manifest(provider_path, ProviderTier.CORE)
                 except Exception as exc:
@@ -1885,17 +1894,9 @@ class MusicAssistant:
                         exc_info=exc,
                     )
 
+        manifest_dirs = await asyncio.to_thread(_discover_manifest_dirs)
         async with TaskManager(self) as tg:
-            for dir_str in await asyncio.to_thread(os.listdir, PROVIDERS_PATH):  # noqa: PTH208, RUF100
-                if dir_str.startswith("."):
-                    # skip hidden directories
-                    continue
-                dir_path = os.path.join(PROVIDERS_PATH, dir_str)
-                if dir_str.startswith("_") and not self.dev_mode:
-                    # only load demo/test providers if debug mode is enabled (e.g. for development)
-                    continue
-                if not await isdir(dir_path):
-                    continue
+            for dir_str, dir_path in manifest_dirs:
                 tg.create_task(load_provider_manifest(dir_str, dir_path))
         self.logger.debug("Loaded %s provider manifests", len(self._provider_manifests))
 
